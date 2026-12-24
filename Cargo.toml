@@ -15,7 +15,7 @@ name = "mcp-client"
 path = "src/main.rs"
 
 [dependencies]
-diverge-sdk = { version = "1.1.1" }
+diverge-sdk = { version = "1.1.2" }
 axum = { version = "0.8.9" }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 # The server's headers, as HTTP has them.
