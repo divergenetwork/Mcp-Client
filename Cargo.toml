@@ -1,0 +1,31 @@
+# The image `mcp-client`: a tool that is another MCP server, reached by
+# its URL, served to the agent that has it.
+[package]
+name = "mcp-client"
+publish = false
+# The image's version: what a release tags it with.
+version = "1.0.0"
+edition = "2024"
+authors = ["Objective Artificial Intelligence, Inc."]
+license = "MIT"
+repository = "https://github.com/divergenetwork/Mcp-Client"
+
+[[bin]]
+name = "mcp-client"
+path = "src/main.rs"
+
+[dependencies]
+diverge-sdk = { version = "1.1.1" }
+axum = { version = "0.8.9" }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+# The server's headers, as HTTP has them.
+http = { version = "1" }
+# The MCP server toward the container proxy, and the MCP client toward the
+# server the template names, over Streamable HTTP.
+rmcp = { version = "3.16.0", default-features = false, features = ["server", "transport-streamable-http-server", "client", "transport-streamable-http-client-reqwest", "reqwest"] }
+# The client rmcp's transport sends with, and the server's URL read.
+reqwest = { version = "0.13", default-features = false }
+schemars = { version = "1.2.3" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt-multi-thread", "sync", "macros"] }

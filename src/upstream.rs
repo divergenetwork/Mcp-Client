@@ -1,0 +1,225 @@
+//! The MCP server the template names, as this tool is its client.
+//!
+//! The rules:
+//!
+//! 1. **One connection, over Streamable HTTP**, with the template's headers
+//!    on every request.
+//! 2. **By `server/discover` first**, on 2026-07-28. Only where the server
+//!    answers that with an error, a connection is made again by
+//!    `initialize`, which agrees on 2025-11-25 or an earlier version the
+//!    server has. Neither connecting is both reasons. What decides is the
+//!    server's answer, never a clock.
+//! 3. **Its list-changed notifications are told to every listener here**
+//!    ([`Peers`]): on 2025-11-25 and before as they arrive, and on
+//!    2026-07-28 on a `subscriptions/listen` stream, opened again whenever
+//!    the server ends it gracefully.
+//! 4. **A connection found closed is made again** for the next request.
+//! 5. **The template's `meta` is set on everything sent to the server**:
+//!    on each request and notification, this tool's own among them, every
+//!    member in place of one of the same name already there.
+
+use std::sync::Arc;
+
+use std::future::Future;
+
+use rmcp::model::{ClientJsonRpcMessage, GetMeta, JsonRpcMessage, ProtocolVersion, ServerNotification, ServerPeerInfo, SubscriptionFilter};
+use rmcp::service::{ClientLifecycleMode, NotificationContext, Peer, RunningService, RxJsonRpcMessage, serve_client_with_lifecycle};
+use rmcp::transport::{StreamableHttpClientTransport, Transport};
+use serde_json::{Map, Value};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{ClientHandler, RoleClient};
+use tokio::sync::Mutex;
+
+use crate::arguments::Checked;
+use crate::peers::Peers;
+
+/// This tool, as the server's client: what it does with the server's
+/// notifications that are not on a listen stream, rule 3.
+#[derive(Clone)]
+struct Handler {
+    peers: Arc<Peers>,
+}
+
+impl ClientHandler for Handler {
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.peers.tools_changed().await;
+    }
+
+    async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.peers.resources_changed().await;
+    }
+}
+
+/// One connection to the server.
+pub struct Connection {
+    service: RunningService<RoleClient, Handler>,
+}
+
+impl Connection {
+    /// The server, to ask.
+    pub fn peer(&self) -> Peer<RoleClient> {
+        self.service.peer().clone()
+    }
+
+    /// What the server said of itself when the connection was made.
+    pub fn info(&self) -> Option<Arc<ServerPeerInfo>> {
+        self.service.peer().peer_info()
+    }
+}
+
+/// A transport to the server, rules 1 and 5.
+fn transport(server: &Checked) -> WithMeta<StreamableHttpClientTransport<reqwest::Client>> {
+    let config = StreamableHttpClientTransportConfig::with_uri(server.url.as_str()).custom_headers(server.headers.clone());
+    WithMeta { inner: StreamableHttpClientTransport::with_client(reqwest::Client::default(), config), meta: server.meta.clone() }
+}
+
+/// A transport that sets the template's `meta` on everything it sends:
+/// rule 5. What it receives it passes on as it is.
+struct WithMeta<T> {
+    inner: T,
+    meta: Map<String, Value>,
+}
+
+impl<T: Transport<RoleClient>> Transport<RoleClient> for WithMeta<T> {
+    type Error = T::Error;
+
+    fn send(&mut self, mut item: ClientJsonRpcMessage) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        with_meta(&mut item, &self.meta);
+        self.inner.send(item)
+    }
+
+    fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send {
+        self.inner.receive()
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close()
+    }
+}
+
+/// A request's or a notification's `_meta`, with each member of `meta`
+/// in place of one of the same name: rule 5.
+pub fn with_meta(message: &mut ClientJsonRpcMessage, meta: &Map<String, Value>) {
+    if meta.is_empty() {
+        return;
+    }
+    let held = match message {
+        JsonRpcMessage::Request(request) => &mut request.request.get_meta_mut().0.0,
+        JsonRpcMessage::Notification(notification) => &mut notification.notification.get_meta_mut().0.0,
+        JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_) => return,
+    };
+    for (name, value) in meta {
+        held.insert(name.clone(), value.clone());
+    }
+}
+
+/// A connection to the server, and its listen stream where it has
+/// one: rules 2 and 3.
+pub async fn connect(server: &Checked, peers: Arc<Peers>) -> Result<Connection, String> {
+    let handler = Handler { peers: peers.clone() };
+    let discover = ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] };
+    let service = match serve_client_with_lifecycle(handler.clone(), transport(server), discover).await {
+        Ok(service) => service,
+        Err(discovered) => match serve_client_with_lifecycle(handler, transport(server), ClientLifecycleMode::Initialize).await {
+            Ok(service) => service,
+            Err(initialized) => return Err(format!("the MCP server at {} could not be connected to. By server/discover: {discovered}. By initialize: {initialized}", server.url)),
+        },
+    };
+    let connection = Connection { service };
+    let modern = connection.info().is_some_and(|info| !info.protocol_version.has_initialize());
+    if modern {
+        tokio::spawn(listening(connection.peer(), peers));
+    }
+    Ok(connection)
+}
+
+/// Rule 3 on 2026-07-28: the server's list-changed notifications, heard
+/// on a listen stream for as long as the connection is open.
+async fn listening(peer: Peer<RoleClient>, peers: Arc<Peers>) {
+    loop {
+        let filter = SubscriptionFilter::builder().tools_list_changed().resources_list_changed().build();
+        let Ok(mut subscription) = peer.listen(filter).await else {
+            return;
+        };
+        loop {
+            match subscription.next().await {
+                Ok(Some(ServerNotification::ToolListChangedNotification(_))) => peers.tools_changed().await,
+                Ok(Some(ServerNotification::ResourceListChangedNotification(_))) => peers.resources_changed().await,
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        if peer.is_transport_closed() {
+            return;
+        }
+    }
+}
+
+/// The server, by one connection held, made again when it is found
+/// closed: rule 4.
+pub struct Upstream {
+    held: Mutex<Option<Connection>>,
+}
+
+impl Upstream {
+    /// Held, with the first connection, made at registration.
+    pub fn new(connection: Connection) -> Self {
+        Self { held: Mutex::new(Some(connection)) }
+    }
+
+    /// The server to ask: the connection held, or a new one where it is
+    /// closed.
+    pub async fn peer(&self, server: &Checked, peers: &Arc<Peers>) -> Result<Peer<RoleClient>, String> {
+        let mut held = self.held.lock().await;
+        if let Some(connection) = held.as_ref() {
+            let peer = connection.peer();
+            if !peer.is_transport_closed() {
+                return Ok(peer);
+            }
+        }
+        let connection = connect(server, peers.clone()).await?;
+        let peer = connection.peer();
+        *held = Some(connection);
+        Ok(peer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rmcp::model::{ClientNotification, ClientRequest, InitializedNotification, ListToolsRequest, RequestId};
+    use serde_json::json;
+
+    use super::*;
+
+    fn meta(value: Value) -> Map<String, Value> {
+        value.as_object().expect("an object").clone()
+    }
+
+    #[test]
+    fn the_templates_meta_is_set_on_a_request_in_place_of_its_own() {
+        let mut request = ClientJsonRpcMessage::request(ClientRequest::ListToolsRequest(ListToolsRequest::default()), RequestId::Number(1));
+        if let JsonRpcMessage::Request(sent) = &mut request {
+            sent.request.get_meta_mut().0.0.insert("tenant".to_string(), json!("theirs"));
+            sent.request.get_meta_mut().0.0.insert("kept".to_string(), json!(1));
+        }
+        with_meta(&mut request, &meta(json!({ "tenant": "ours", "added": true })));
+        let sent = serde_json::to_value(&request).expect("JSON");
+        assert_eq!(sent["params"]["_meta"], json!({ "tenant": "ours", "kept": 1, "added": true }), "{sent}");
+    }
+
+    #[test]
+    fn the_templates_meta_is_set_on_a_notification() {
+        let mut notification = ClientJsonRpcMessage::notification(ClientNotification::InitializedNotification(InitializedNotification::default()));
+        with_meta(&mut notification, &meta(json!({ "tenant": "ours" })));
+        let sent = serde_json::to_value(&notification).expect("JSON");
+        assert_eq!(sent["params"]["_meta"]["tenant"], json!("ours"), "{sent}");
+    }
+
+    #[test]
+    fn no_meta_changes_nothing() {
+        let mut request = ClientJsonRpcMessage::request(ClientRequest::ListToolsRequest(ListToolsRequest::default()), RequestId::Number(1));
+        let before = serde_json::to_value(&request).expect("JSON");
+        with_meta(&mut request, &Map::new());
+        assert_eq!(serde_json::to_value(&request).expect("JSON"), before);
+    }
+}

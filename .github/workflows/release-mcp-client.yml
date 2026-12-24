@@ -1,0 +1,27 @@
+# Releases Mcp-Client's image, `mcp-client`, to registry.diverge.network,
+# by hand: Actions, this workflow, Run workflow.
+#
+# Its version is the `version` of `Cargo.toml`. It is tagged with that
+# and with `latest`. What it does is `release-image.yml`.
+
+name: release mcp-client
+
+on:
+  workflow_dispatch:
+
+# One release of this image at a time, and none cut short.
+concurrency:
+  group: release-mcp-client
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write   # GitHub signs the run the token it publishes by
+
+jobs:
+  release:
+    uses: ./.github/workflows/release-image.yml
+    with:
+      image: mcp-client
+      folder: .
+      namespace: diverge
