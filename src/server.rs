@@ -6,8 +6,9 @@
 //! 1. **It is that server, by its own name.** It says of itself what the
 //!    server said when first connected to: its name, its version and its
 //!    instructions, so an agent sees its tools as `<its name>_<tool>`. It
-//!    has the server's tools, and its resources where the server has
-//!    them, and says when either list changes.
+//!    offers of the server's capabilities its tools, its resources and
+//!    each one's list-changed notification, where the server has them
+//!    ([`upstream::offered`]), and nothing else.
 //! 2. **Every request is the server's**, asked of it and answered as it
 //!    answers, its errors included.
 //! 3. **Who in Diverge is calling is not sent on**: Diverge's attestation
@@ -28,6 +29,7 @@ use rmcp::{ErrorData, RoleClient, RoleServer, ServerHandler};
 use serde_json::{Map, Value};
 
 use crate::NAME;
+use crate::upstream;
 use crate::state::Shared;
 
 /// The MCP server, over the state every session shares.
@@ -90,14 +92,10 @@ impl ServerHandler for Server {
     /// Rule 1.
     fn get_info(&self) -> ServerConfig {
         let Some(registered) = self.0.registered.get() else {
-            return ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(Implementation::new(NAME, env!("CARGO_PKG_VERSION")));
+            return ServerConfig::new(ServerCapabilities::default()).with_server_info(Implementation::new(NAME, env!("CARGO_PKG_VERSION")));
         };
         let info = &registered.info;
-        let capabilities = if info.capabilities.resources.is_some() {
-            ServerCapabilities::builder().enable_tools().enable_tool_list_changed().enable_resources().enable_resources_list_changed().build()
-        } else {
-            ServerCapabilities::builder().enable_tools().enable_tool_list_changed().build()
-        };
+        let capabilities = upstream::offered(&info.capabilities);
         let identity = info.server_info.clone().unwrap_or_else(|| Implementation::new(NAME, env!("CARGO_PKG_VERSION")));
         let config = ServerConfig::new(capabilities).with_server_info(identity);
         match &info.instructions {

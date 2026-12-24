@@ -83,8 +83,8 @@ each time it starts.
 ## What an agent does with it
 
 An agent sees each of the server's tools as `<the server's name>_<tool>`: the name the server gives
-itself. It reads the server's resources too, where it has any. When the server's tools or resources
-change, the agent is told.
+itself. It reads the server's resources too, where it has any. Where the server says its tools or its
+resources can change, the agent is told each time they do.
 
 An agent given two Mcp-Clients for two servers that give themselves the same name sees their tools under
 one name.

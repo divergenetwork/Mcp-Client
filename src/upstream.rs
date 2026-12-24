@@ -9,12 +9,15 @@
 //!    `initialize`, which agrees on 2025-11-25 or an earlier version the
 //!    server has. Neither connecting is both reasons. What decides is the
 //!    server's answer, never a clock.
-//! 3. **Its list-changed notifications are told to every listener here**
-//!    ([`Peers`]): on 2025-11-25 and before as they arrive, and on
-//!    2026-07-28 on a `subscriptions/listen` stream, opened again whenever
-//!    the server ends it gracefully.
-//! 4. **A connection found closed is made again** for the next request.
-//! 5. **The template's `meta` is set on everything sent to the server**:
+//! 3. **What is offered is what the server has, of four things**: tools,
+//!    resources, and each one's list-changed notification ([`offered`]).
+//! 4. **Only those list-changed notifications are told** to every listener
+//!    here ([`Peers`]), and only of a list whose changes are offered: on
+//!    2025-11-25 and before as they arrive, and on 2026-07-28 on a
+//!    `subscriptions/listen` stream for just those, opened again whenever
+//!    the server ends it gracefully. Nothing else the server says is told.
+//! 5. **A connection found closed is made again** for the next request.
+//! 6. **The template's `meta` is set on everything sent to the server**:
 //!    on each request and notification, this tool's own among them, every
 //!    member in place of one of the same name already there.
 
@@ -22,7 +25,7 @@ use std::sync::Arc;
 
 use std::future::Future;
 
-use rmcp::model::{ClientJsonRpcMessage, GetMeta, JsonRpcMessage, ProtocolVersion, ServerNotification, ServerPeerInfo, SubscriptionFilter};
+use rmcp::model::{ClientJsonRpcMessage, GetMeta, JsonRpcMessage, ProtocolVersion, ResourcesCapability, ServerCapabilities, ServerNotification, ServerPeerInfo, SubscriptionFilter, ToolsCapability};
 use rmcp::service::{ClientLifecycleMode, NotificationContext, Peer, RunningService, RxJsonRpcMessage, serve_client_with_lifecycle};
 use rmcp::transport::{StreamableHttpClientTransport, Transport};
 use serde_json::{Map, Value};
@@ -33,20 +36,52 @@ use tokio::sync::Mutex;
 use crate::arguments::Checked;
 use crate::peers::Peers;
 
+/// What this tool offers of the server's capabilities, rule 3: tools,
+/// resources, and each one's list-changed notification, each where the
+/// server has it, and nothing else.
+pub fn offered(server: &ServerCapabilities) -> ServerCapabilities {
+    let mut offered = ServerCapabilities::default();
+    if let Some(tools) = &server.tools {
+        let mut kept = ToolsCapability::default();
+        kept.list_changed = tools.list_changed.filter(|changes| *changes);
+        offered.tools = Some(kept);
+    }
+    if let Some(resources) = &server.resources {
+        let mut kept = ResourcesCapability::default();
+        kept.list_changed = resources.list_changed.filter(|changes| *changes);
+        offered.resources = Some(kept);
+    }
+    offered
+}
+
+/// Whether the changes of the tool list are offered: rule 4.
+fn tools_change(server: &ServerCapabilities) -> bool {
+    offered(server).tools.and_then(|tools| tools.list_changed) == Some(true)
+}
+
+/// Whether the changes of the resource list are offered: rule 4.
+fn resources_change(server: &ServerCapabilities) -> bool {
+    offered(server).resources.and_then(|resources| resources.list_changed) == Some(true)
+}
+
 /// This tool, as the server's client: what it does with the server's
-/// notifications that are not on a listen stream, rule 3.
+/// notifications that are not on a listen stream, rule 4.
 #[derive(Clone)]
 struct Handler {
     peers: Arc<Peers>,
 }
 
 impl ClientHandler for Handler {
-    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
-        self.peers.tools_changed().await;
+    async fn on_tool_list_changed(&self, context: NotificationContext<RoleClient>) {
+        if context.peer.peer_info().is_some_and(|info| tools_change(&info.capabilities)) {
+            self.peers.tools_changed().await;
+        }
     }
 
-    async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
-        self.peers.resources_changed().await;
+    async fn on_resource_list_changed(&self, context: NotificationContext<RoleClient>) {
+        if context.peer.peer_info().is_some_and(|info| resources_change(&info.capabilities)) {
+            self.peers.resources_changed().await;
+        }
     }
 }
 
@@ -67,14 +102,14 @@ impl Connection {
     }
 }
 
-/// A transport to the server, rules 1 and 5.
+/// A transport to the server, rules 1 and 6.
 fn transport(server: &Checked) -> WithMeta<StreamableHttpClientTransport<reqwest::Client>> {
     let config = StreamableHttpClientTransportConfig::with_uri(server.url.as_str()).custom_headers(server.headers.clone());
     WithMeta { inner: StreamableHttpClientTransport::with_client(reqwest::Client::default(), config), meta: server.meta.clone() }
 }
 
 /// A transport that sets the template's `meta` on everything it sends:
-/// rule 5. What it receives it passes on as it is.
+/// rule 6. What it receives it passes on as it is.
 struct WithMeta<T> {
     inner: T,
     meta: Map<String, Value>,
@@ -98,7 +133,7 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for WithMeta<T> {
 }
 
 /// A request's or a notification's `_meta`, with each member of `meta`
-/// in place of one of the same name: rule 5.
+/// in place of one of the same name: rule 6.
 pub fn with_meta(message: &mut ClientJsonRpcMessage, meta: &Map<String, Value>) {
     if meta.is_empty() {
         return;
@@ -114,7 +149,7 @@ pub fn with_meta(message: &mut ClientJsonRpcMessage, meta: &Map<String, Value>) 
 }
 
 /// A connection to the server, and its listen stream where it has
-/// one: rules 2 and 3.
+/// one: rules 2 and 4.
 pub async fn connect(server: &Checked, peers: Arc<Peers>) -> Result<Connection, String> {
     let handler = Handler { peers: peers.clone() };
     let discover = ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] };
@@ -126,25 +161,35 @@ pub async fn connect(server: &Checked, peers: Arc<Peers>) -> Result<Connection, 
         },
     };
     let connection = Connection { service };
-    let modern = connection.info().is_some_and(|info| !info.protocol_version.has_initialize());
-    if modern {
-        tokio::spawn(listening(connection.peer(), peers));
+    if let Some(info) = connection.info().filter(|info| !info.protocol_version.has_initialize()) {
+        let (tools, resources) = (tools_change(&info.capabilities), resources_change(&info.capabilities));
+        if tools || resources {
+            tokio::spawn(listening(connection.peer(), peers, tools, resources));
+        }
     }
     Ok(connection)
 }
 
-/// Rule 3 on 2026-07-28: the server's list-changed notifications, heard
-/// on a listen stream for as long as the connection is open.
-async fn listening(peer: Peer<RoleClient>, peers: Arc<Peers>) {
+/// Rule 4 on 2026-07-28: the server's list-changed notifications that are
+/// offered, `tools` and `resources`, heard on a listen stream for as long
+/// as the connection is open.
+async fn listening(peer: Peer<RoleClient>, peers: Arc<Peers>, tools: bool, resources: bool) {
     loop {
-        let filter = SubscriptionFilter::builder().tools_list_changed().resources_list_changed().build();
+        let mut filter = SubscriptionFilter::builder();
+        if tools {
+            filter = filter.tools_list_changed();
+        }
+        if resources {
+            filter = filter.resources_list_changed();
+        }
+        let filter = filter.build();
         let Ok(mut subscription) = peer.listen(filter).await else {
             return;
         };
         loop {
             match subscription.next().await {
-                Ok(Some(ServerNotification::ToolListChangedNotification(_))) => peers.tools_changed().await,
-                Ok(Some(ServerNotification::ResourceListChangedNotification(_))) => peers.resources_changed().await,
+                Ok(Some(ServerNotification::ToolListChangedNotification(_))) if tools => peers.tools_changed().await,
+                Ok(Some(ServerNotification::ResourceListChangedNotification(_))) if resources => peers.resources_changed().await,
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break,
             }
@@ -213,6 +258,29 @@ mod tests {
         with_meta(&mut notification, &meta(json!({ "tenant": "ours" })));
         let sent = serde_json::to_value(&notification).expect("JSON");
         assert_eq!(sent["params"]["_meta"]["tenant"], json!("ours"), "{sent}");
+    }
+
+    fn capabilities(value: Value) -> ServerCapabilities {
+        serde_json::from_value(value).expect("capabilities")
+    }
+
+    #[test]
+    fn what_is_offered_is_what_the_server_has_of_four_things() {
+        let all = capabilities(json!({ "tools": { "listChanged": true }, "resources": { "listChanged": true, "subscribe": true }, "prompts": { "listChanged": true }, "logging": {}, "completions": {} }));
+        assert_eq!(serde_json::to_value(offered(&all)).expect("JSON"), json!({ "tools": { "listChanged": true }, "resources": { "listChanged": true } }));
+        let quiet = capabilities(json!({ "tools": {}, "resources": { "listChanged": false } }));
+        assert_eq!(serde_json::to_value(offered(&quiet)).expect("JSON"), json!({ "tools": {}, "resources": {} }));
+        let tools_only = capabilities(json!({ "tools": { "listChanged": true }, "prompts": {} }));
+        assert_eq!(serde_json::to_value(offered(&tools_only)).expect("JSON"), json!({ "tools": { "listChanged": true } }));
+        assert_eq!(serde_json::to_value(offered(&capabilities(json!({})))).expect("JSON"), json!({}));
+    }
+
+    #[test]
+    fn a_change_is_told_only_where_it_is_offered() {
+        let tools_changing = capabilities(json!({ "tools": { "listChanged": true }, "resources": {} }));
+        assert!(tools_change(&tools_changing) && !resources_change(&tools_changing));
+        let neither = capabilities(json!({ "tools": {}, "prompts": { "listChanged": true } }));
+        assert!(!tools_change(&neither) && !resources_change(&neither));
     }
 
     #[test]
