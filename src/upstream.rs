@@ -16,7 +16,10 @@
 //!    2025-11-25 and before as they arrive, and on 2026-07-28 on a
 //!    `subscriptions/listen` stream for just those, opened again whenever
 //!    the server ends it gracefully. Nothing else the server says is told.
-//! 5. **A connection found closed is made again** for the next request.
+//! 5. **A connection that closes ends every notification stream here**,
+//!    then and there ([`Peers::ended`]): what follows is the caller's to
+//!    decide. A connection found closed is made again for the next
+//!    request, a listen stream's among them.
 //! 6. **The template's `meta` is set on everything sent to the server**:
 //!    on each request and notification, this tool's own among them, every
 //!    member in place of one of the same name already there.
@@ -31,7 +34,7 @@ use rmcp::transport::{StreamableHttpClientTransport, Transport};
 use serde_json::{Map, Value};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientHandler, RoleClient};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::arguments::Checked;
 use crate::peers::Peers;
@@ -88,6 +91,8 @@ impl ClientHandler for Handler {
 /// One connection to the server.
 pub struct Connection {
     service: RunningService<RoleClient, Handler>,
+    /// Whether it has closed: rule 5.
+    ended: watch::Receiver<bool>,
 }
 
 impl Connection {
@@ -100,19 +105,27 @@ impl Connection {
     pub fn info(&self) -> Option<Arc<ServerPeerInfo>> {
         self.service.peer().peer_info()
     }
+
+    /// Whether the connection has closed, to be told when it does.
+    pub fn ended(&self) -> watch::Receiver<bool> {
+        self.ended.clone()
+    }
 }
 
-/// A transport to the server, rules 1 and 6.
-fn transport(server: &Checked) -> WithMeta<StreamableHttpClientTransport<reqwest::Client>> {
+/// A transport to the server, rules 1, 5 and 6: `ended` is told when it
+/// closes.
+fn transport(server: &Checked, ended: watch::Sender<bool>) -> WithMeta<StreamableHttpClientTransport<reqwest::Client>> {
     let config = StreamableHttpClientTransportConfig::with_uri(server.url.as_str()).custom_headers(server.headers.clone());
-    WithMeta { inner: StreamableHttpClientTransport::with_client(reqwest::Client::default(), config), meta: server.meta.clone() }
+    WithMeta { inner: StreamableHttpClientTransport::with_client(reqwest::Client::default(), config), meta: server.meta.clone(), ended }
 }
 
-/// A transport that sets the template's `meta` on everything it sends:
-/// rule 6. What it receives it passes on as it is.
+/// A transport that sets the template's `meta` on everything it sends,
+/// rule 6, and says when it has closed, rule 5: when it has no more to
+/// receive. What it receives it passes on as it is.
 struct WithMeta<T> {
     inner: T,
     meta: Map<String, Value>,
+    ended: watch::Sender<bool>,
 }
 
 impl<T: Transport<RoleClient>> Transport<RoleClient> for WithMeta<T> {
@@ -124,7 +137,15 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for WithMeta<T> {
     }
 
     fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send {
-        self.inner.receive()
+        let ended = self.ended.clone();
+        let received = self.inner.receive();
+        async move {
+            let message = received.await;
+            if message.is_none() {
+                ended.send_replace(true);
+            }
+            message
+        }
     }
 
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
@@ -153,14 +174,29 @@ pub fn with_meta(message: &mut ClientJsonRpcMessage, meta: &Map<String, Value>) 
 pub async fn connect(server: &Checked, peers: Arc<Peers>) -> Result<Connection, String> {
     let handler = Handler { peers: peers.clone() };
     let discover = ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] };
-    let service = match serve_client_with_lifecycle(handler.clone(), transport(server), discover).await {
-        Ok(service) => service,
-        Err(discovered) => match serve_client_with_lifecycle(handler, transport(server), ClientLifecycleMode::Initialize).await {
-            Ok(service) => service,
-            Err(initialized) => return Err(format!("the MCP server at {} could not be connected to. By server/discover: {discovered}. By initialize: {initialized}", server.url)),
-        },
+    // Each attempt is its own transport, told its own end: only the one
+    // that connects is watched.
+    let (ended, watched) = watch::channel(false);
+    let (service, ended) = match serve_client_with_lifecycle(handler.clone(), transport(server, ended), discover).await {
+        Ok(service) => (service, watched),
+        Err(discovered) => {
+            let (ended, watched) = watch::channel(false);
+            match serve_client_with_lifecycle(handler, transport(server, ended), ClientLifecycleMode::Initialize).await {
+                Ok(service) => (service, watched),
+                Err(initialized) => return Err(format!("the MCP server at {} could not be connected to. By server/discover: {discovered}. By initialize: {initialized}", server.url)),
+            }
+        }
     };
-    let connection = Connection { service };
+    // Rule 5: its end is every notification stream's.
+    tokio::spawn({
+        let (mut ended, peers) = (ended.clone(), peers.clone());
+        async move {
+            if ended.wait_for(|ended| *ended).await.is_ok() {
+                peers.ended().await;
+            }
+        }
+    });
+    let connection = Connection { service, ended };
     if let Some(info) = connection.info().filter(|info| !info.protocol_version.has_initialize()) {
         let (tools, resources) = (tools_change(&info.capabilities), resources_change(&info.capabilities));
         if tools || resources {
@@ -215,17 +251,28 @@ impl Upstream {
     /// The server to ask: the connection held, or a new one where it is
     /// closed.
     pub async fn peer(&self, server: &Checked, peers: &Arc<Peers>) -> Result<Peer<RoleClient>, String> {
+        self.open(server, peers).await.map(|(peer, _)| peer)
+    }
+
+    /// Whether the connection asked on has closed, to be told when it
+    /// does: of the connection held, or of a new one where it is closed.
+    pub async fn ended(&self, server: &Checked, peers: &Arc<Peers>) -> Result<watch::Receiver<bool>, String> {
+        self.open(server, peers).await.map(|(_, ended)| ended)
+    }
+
+    /// The connection held, or a new one where it is closed: rule 5.
+    async fn open(&self, server: &Checked, peers: &Arc<Peers>) -> Result<(Peer<RoleClient>, watch::Receiver<bool>), String> {
         let mut held = self.held.lock().await;
         if let Some(connection) = held.as_ref() {
             let peer = connection.peer();
-            if !peer.is_transport_closed() {
-                return Ok(peer);
+            if !peer.is_transport_closed() && !*connection.ended.borrow() {
+                return Ok((peer, connection.ended()));
             }
         }
         let connection = connect(server, peers.clone()).await?;
-        let peer = connection.peer();
+        let opened = (connection.peer(), connection.ended());
         *held = Some(connection);
-        Ok(peer)
+        Ok(opened)
     }
 }
 

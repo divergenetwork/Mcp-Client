@@ -14,6 +14,10 @@
 //!    peer whose send failed is dropped after the round, and so is a sink
 //!    whose stream has closed. A sink that refuses a notification it never
 //!    accepted is kept.
+//! 5. **When the server's connection closes, every session is closed**,
+//!    by its id, and let go ([`Peers::ended`]). A listen stream ends of
+//!    itself, on the connection it was opened on
+//!    ([`server`](crate::server)).
 //!
 //! Ported from Guild's, with resources beside tools.
 
@@ -22,6 +26,9 @@ use std::collections::HashMap;
 use rmcp::RoleServer;
 use rmcp::model::{ResourceListChangedNotification, ServerNotification, ToolListChangedNotification};
 use rmcp::service::{Peer, SubscriptionSendError, SubscriptionSink};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::{SessionId, SessionManager as _};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 /// Every session and listen stream of this MCP server, each by an
@@ -29,11 +36,13 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 pub struct Peers {
     inner: Mutex<Registry>,
+    /// The sessions, to close them by: rule 5. None in a test.
+    sessions: Option<Arc<LocalSessionManager>>,
 }
 
 #[derive(Default)]
 struct Registry {
-    peers: HashMap<u64, Peer<RoleServer>>,
+    peers: HashMap<u64, (Peer<RoleServer>, Option<SessionId>)>,
     sinks: HashMap<u64, SubscriptionSink>,
     next: u64,
 }
@@ -47,12 +56,29 @@ impl Registry {
 }
 
 impl Peers {
-    /// A session's peer, once it has initialized: rules 1 and 3.
-    pub async fn insert(&self, peer: Peer<RoleServer>) {
+    /// Every session and listen stream, the sessions closed by `sessions`.
+    pub fn new(sessions: Arc<LocalSessionManager>) -> Self {
+        Self { inner: Mutex::default(), sessions: Some(sessions) }
+    }
+
+    /// A session's peer, once it has initialized, with its id to close it
+    /// by: rules 1, 3 and 5.
+    pub async fn insert(&self, peer: Peer<RoleServer>, session: Option<SessionId>) {
         let mut registry = self.inner.lock().await;
-        registry.peers.retain(|_, held| !held.is_transport_closed());
+        registry.peers.retain(|_, (held, _)| !held.is_transport_closed());
         let id = registry.mint();
-        registry.peers.insert(id, peer);
+        registry.peers.insert(id, (peer, session));
+    }
+
+    /// The server's connection closed: every session closed, and let go.
+    /// Rule 5.
+    pub async fn ended(&self) {
+        let sessions: Vec<SessionId> = self.inner.lock().await.peers.drain().filter_map(|(_, (_, session))| session).collect();
+        if let Some(manager) = &self.sessions {
+            for session in sessions {
+                let _ = manager.close_session(&session).await;
+            }
+        }
     }
 
     /// A listen stream's sink: its id, to let it go by when the stream
@@ -83,8 +109,8 @@ impl Peers {
     async fn broadcast(&self, notification: ServerNotification) {
         let (peers, sinks) = {
             let mut registry = self.inner.lock().await;
-            registry.peers.retain(|_, held| !held.is_transport_closed());
-            let peers: Vec<(u64, Peer<RoleServer>)> = registry.peers.iter().map(|(id, peer)| (*id, peer.clone())).collect();
+            registry.peers.retain(|_, (held, _)| !held.is_transport_closed());
+            let peers: Vec<(u64, Peer<RoleServer>)> = registry.peers.iter().map(|(id, (peer, _))| (*id, peer.clone())).collect();
             let sinks: Vec<(u64, SubscriptionSink)> = registry.sinks.iter().map(|(id, sink)| (*id, sink.clone())).collect();
             (peers, sinks)
         };

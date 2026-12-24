@@ -10,7 +10,6 @@ use crate::upstream::Upstream;
 
 /// The container's own: the server it is, once registered, and who to
 /// tell when the server's lists change.
-#[derive(Default)]
 pub struct State {
     /// Every listener here: [`Peers`].
     pub peers: Arc<Peers>,
@@ -27,6 +26,13 @@ pub struct Registered {
     pub info: Arc<ServerPeerInfo>,
     /// The connection to it.
     pub upstream: Upstream,
+}
+
+impl State {
+    /// Before the registration, with whom to tell.
+    pub fn new(peers: Peers) -> Self {
+        Self { peers: Arc::new(peers), registered: OnceLock::new() }
+    }
 }
 
 /// The state, shared.

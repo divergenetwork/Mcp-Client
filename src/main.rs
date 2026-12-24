@@ -65,14 +65,15 @@ fn schema() {
 
 /// The server, for the container's life, bound on the loopback.
 async fn serve() {
-    let state = Arc::new(State::default());
     // No MCP session ends for being idle, and none for being slow to
     // begin: the proxy keeps one session for as long as it needs it.
     let mut sessions = LocalSessionManager::default();
     sessions.session_config.keep_alive = None;
     sessions.session_config.init_timeout = None;
+    let sessions = Arc::new(sessions);
+    let state = Arc::new(State::new(peers::Peers::new(sessions.clone())));
     let served = state.clone();
-    let mcp = StreamableHttpService::new(move || Ok(server::Server(served.clone())), Arc::new(sessions), StreamableHttpServerConfig::default());
+    let mcp = StreamableHttpService::new(move || Ok(server::Server(served.clone())), sessions, StreamableHttpServerConfig::default());
     let app = axum::Router::new().route("/register", axum::routing::post(register::register)).nest_service("/mcp", mcp).with_state(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", diverge_sdk::container_proxy::inside::port())).await.expect("the port could not be bound");
     axum::serve(listener, app).await.expect("the server stopped unexpectedly");

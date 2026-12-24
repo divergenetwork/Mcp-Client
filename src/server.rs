@@ -19,12 +19,17 @@
 //!    a new one where it is a list or a read, and never where it is a call,
 //!    which the server may have run.
 //! 5. **Every session and listen stream is told** when the server's lists
-//!    change ([`Peers`](crate::peers::Peers)).
+//!    change ([`Peers`](crate::peers::Peers)), and ends when the server's
+//!    connection closes: a listen stream fails, saying so, and a session is
+//!    closed. A listen opened after is on a new connection, or fails where
+//!    none can be made.
 
 use std::future::Future;
 
 use rmcp::model::{CallToolRequestParams, CallToolResponse, Implementation, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, RequestMetaObject, ServerCapabilities, ServerConfig, SubscriptionFilter};
 use rmcp::service::{NotificationContext, Peer, RequestContext, ServiceError, SubscriptionContext};
+use rmcp::transport::common::http_header::HEADER_SESSION_ID;
+use rmcp::transport::streamable_http_server::session::SessionId;
 use rmcp::{ErrorData, RoleClient, RoleServer, ServerHandler};
 use serde_json::{Map, Value};
 
@@ -104,9 +109,11 @@ impl ServerHandler for Server {
         }
     }
 
-    /// Rule 5: a session of 2025-11-25 or before, kept to be told.
+    /// Rule 5: a session of 2025-11-25 or before, kept to be told, by its
+    /// id, to be closed when the server's connection closes.
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
-        self.0.peers.insert(context.peer).await;
+        let session = context.extensions.get::<axum::http::request::Parts>().and_then(|parts| parts.headers.get(HEADER_SESSION_ID)).and_then(|value| value.to_str().ok()).map(SessionId::from);
+        self.0.peers.insert(context.peer, session).await;
     }
 
     /// Rule 5 on 2026-07-28: whatever is asked for is accepted, and rmcp
@@ -115,12 +122,20 @@ impl ServerHandler for Server {
         Some(requested.clone())
     }
 
-    /// One listen stream, for as long as it is open.
+    /// One listen stream, on the server's connection, for as long as both
+    /// are open: rule 5.
     async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        let Some(registered) = self.0.registered.get() else {
+            return Err(ErrorData::internal_error("the tool is not registered yet, so it has no server to listen to", None));
+        };
+        let mut ended = registered.upstream.ended(&registered.server, &self.0.peers).await.map_err(|why| ErrorData::internal_error(why, None))?;
         let id = self.0.peers.listen(context.sink().clone()).await;
-        context.cancelled().await;
+        let outcome = tokio::select! {
+            () = context.cancelled() => Ok(()),
+            _ = ended.wait_for(|ended| *ended) => Err(ErrorData::internal_error("the MCP server's connection closed, and its notifications with it", None)),
+        };
         self.0.peers.unlisten(id).await;
-        Ok(())
+        outcome
     }
 
     async fn list_tools(&self, request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
