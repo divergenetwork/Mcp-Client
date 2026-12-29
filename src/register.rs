@@ -4,7 +4,6 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use diverge_sdk::container_proxy::inside::register::request::Request;
-use diverge_sdk::container_proxy::inside::register::response::Response;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -23,8 +22,8 @@ static REGISTERING: Mutex<()> = Mutex::const_new(());
 /// 3. The server is connected to. One that cannot be is `400`, with what
 ///    it answered, so the tool does not start. One that names itself
 ///    nothing is the same: an agent sees its tools under its name.
-/// 4. Otherwise `200`, asking for nothing. A tool declares no tools.
-pub async fn register(State(state): State<Shared>, Json(request): Json<Request>) -> Result<(StatusCode, Json<Response>), (StatusCode, Json<Value>)> {
+/// 4. Otherwise `204`.
+pub async fn register(State(state): State<Shared>, Json(request): Json<Request>) -> Result<StatusCode, (StatusCode, Json<Value>)> {
     let refused = |kind: &str, why: String| (StatusCode::BAD_REQUEST, Json(json!({ "kind": kind, "error": why })));
     // Rule 1.
     let arguments: Arguments = serde_json::from_value(request.arguments.clone()).map_err(|error| refused("arguments", error.to_string()))?;
@@ -41,5 +40,5 @@ pub async fn register(State(state): State<Shared>, Json(request): Json<Request>)
     };
     let _ = state.registered.set(Registered { server, info, upstream: Upstream::new(connection) });
     // Rule 4.
-    Ok((StatusCode::OK, Json(Response { dependencies: Vec::new(), permissions: Vec::new() })))
+    Ok(StatusCode::NO_CONTENT)
 }

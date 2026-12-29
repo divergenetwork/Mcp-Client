@@ -50,11 +50,20 @@ credential it asks for, such as an API key.
 
 ## Setting it up
 
+Make a tool template for the server, and attach it to the agent:
+
 ```json
 {
-  "url": "https://example.com/mcp",
-  "headers": {"Authorization": "Bearer <token>"},
-  "meta": {"com.example/tenant": "acme"}
+  "image": {"digest": "sha256:<this image's digest>",
+            "references": [{"registry": "registry.diverge.network", "name": "diverge/mcp-client"}]},
+  "extra_memory": 0,
+  "extra_disk": 0,
+  "arguments": {
+    "url": "https://example.com/mcp",
+    "headers": {"Authorization": "Bearer <token>"},
+    "meta": {"com.example/tenant": "acme"}
+  },
+  "authorizer": "none"
 }
 ```
 
@@ -62,20 +71,7 @@ credential it asks for, such as an API key.
 - **`headers`**: HTTP headers sent with every request to the server. **A credential goes here.**
 - **`meta`**: `_meta` members set on everything sent to the server, each in place of one of the same
   name already there.
-
-Make a template, and give it to the agent:
-
-```bash
-diverge run tools templates create '{
-  "image": {"digest": "sha256:<this image's digest>",
-            "references": [{"registry": "registry.diverge.network", "name": "diverge/mcp-client"}]},
-  "extra_memory": 0,
-  "extra_disk": 0,
-  "arguments": {"url": "<the server's URL>", "headers": {"Authorization": "Bearer <token>"}}
-}'
-# {"created":"<tool template id>"}
-diverge run agents edit '{"agent":{"name":"<agent>"},"patch":[{"op":"add","path":"/tools/<tool template id>","value":{}}]}'
-```
+- **`authorizer`** is `"none"`: Mcp-Client asks the civilization for nothing.
 
 Each agent has an Mcp-Client of its own. It runs only while it is being used, and connects to the server
 each time it starts.
