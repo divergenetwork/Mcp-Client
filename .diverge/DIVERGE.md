@@ -50,7 +50,8 @@ credential it asks for, such as an API key.
 
 ## Setting it up
 
-Make a tool template for the server, and attach it to the agent:
+Make a tool template for the server, and attach it to the agent or list it in the `tools` of the agent's
+template:
 
 ```json
 {
