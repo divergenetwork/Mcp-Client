@@ -1,8 +1,9 @@
 //! What every door of the program shares.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use rmcp::model::ServerPeerInfo;
+use tokio::sync::OnceCell;
 
 use crate::arguments::Checked;
 use crate::peers::Peers;
@@ -14,7 +15,7 @@ pub struct State {
     /// Every listener here: [`Peers`].
     pub peers: Arc<Peers>,
     /// Set once, by the registration.
-    pub registered: OnceLock<Registered>,
+    pub registered: OnceCell<Registered>,
 }
 
 /// What the registration made.
@@ -31,7 +32,7 @@ pub struct Registered {
 impl State {
     /// Before the registration, with whom to tell.
     pub fn new(peers: Peers) -> Self {
-        Self { peers: Arc::new(peers), registered: OnceLock::new() }
+        Self { peers: Arc::new(peers), registered: OnceCell::new() }
     }
 }
 
